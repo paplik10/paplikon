@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urljoin
@@ -194,12 +195,33 @@ CACHE_TTL = 900
 KEV_CACHE_TTL = 86400
 VERBOSE = False
 
+# CVE lookup: OSV ecosystems for libraries, NVD CPE for servers/CMS
+OSV_ECOSYSTEMS = {
+    "jquery": ("npm", "jquery"),
+    "react": ("npm", "react"),
+    "vue": ("npm", "vue"),
+    "angular": ("npm", "@angular/core"),
+    "next": ("npm", "next"),
+    "django": ("PyPI", "Django"),
+    "laravel": ("Packagist", "laravel/framework"),
+}
+NVD_CPE = {
+    "nginx": ("f5", "nginx"),
+    "apache": ("apache", "http_server"),
+    "php": ("php", "php"),
+    "wordpress": ("wordpress", "wordpress"),
+    "litespeed": ("litespeedtech", "litespeed_web_server"),
+}
+VERSION_RE = re.compile(r"^\d+(?:\.\d+){0,3}$")
+
 
 def is_valid_dns_label(label):
     if not label:
         return False
     s = str(label).strip().lower()
-    if len(s) > 63 or s.startswith("-") or s.endswith("-") or "--" in s:
+    if len(s) > 63 or s.startswith("-") or s.endswith("-"):
+        return False
+    if "--" in s and not s.startswith("xn--"):
         return False
     return bool(DNS_LABEL_RE.match(s))
 
@@ -259,6 +281,12 @@ def require_async_engine():
         print(Fore.RED + Style.BRIGHT + "[X] aiohttp is required.")
         print(Fore.RED + "    Install: pip install 'aiohttp[speedups]' aiodns --break-system-packages")
         sys.exit(1)
+    try:
+        import dns.resolver  # noqa: F401
+    except ImportError:
+        print(Fore.RED + Style.BRIGHT + "[X] dnspython is required for DNS audits.")
+        print(Fore.RED + "    Install: pip install dnspython --break-system-packages")
+        sys.exit(1)
 
 
 def registrable_domain(domain):
@@ -270,48 +298,72 @@ def registrable_domain(domain):
 
 
 def load_scope(scope_file):
+    """Load scope rules with explicit semantics:
+    - example.com       -> exact host only
+    - *.example.com     -> any subdomain of example.com (not the apex itself)
+    - api.example.com   -> exact host only
+    """
     p = Path(scope_file)
     if not p.exists():
         print(Fore.RED + f"[X] Scope file not found: {scope_file}")
         sys.exit(1)
-    entries = set()
+    exact = set()
+    wildcards = set()  # base domains for *.base
     for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
         line = line.strip().lower()
-        if line and not line.startswith("#"):
-            entries.add(line.lstrip("*.").rstrip("."))
-    return entries
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("*."):
+            base = line[2:].rstrip(".")
+            if base:
+                wildcards.add(base)
+        else:
+            exact.add(line.rstrip("."))
+    return {"exact": exact, "wildcards": wildcards}
 
 
 def domain_in_scope(domain, scope_set):
-    d = domain.lower().rstrip(".")
-    for e in scope_set:
-        if d == e or d.endswith("." + e):
-            return True
-    if tldextract and registrable_domain(d) in {registrable_domain(e) for e in scope_set}:
+    """Check host against structured scope rules from load_scope()."""
+    if not scope_set:
         return True
+    d = domain.lower().rstrip(".")
+    exact = scope_set.get("exact") or set()
+    wildcards = scope_set.get("wildcards") or set()
+
+    if d in exact:
+        return True
+    for base in wildcards:
+        # *.example.com matches foo.example.com, a.b.example.com — not example.com itself
+        if d != base and d.endswith("." + base):
+            return True
     return False
 
 
 def load_cf_ranges():
-    v4, v6 = [], []
-    try:
-        txt4 = requests.get("https://www.cloudflare.com/ips-v4", timeout=4).text.split()
-        v4 = [ipaddress.ip_network(n.strip()) for n in txt4 if n.strip()]
-    except Exception:
-        pass
-    for n in CF_IPV4_LIST:
-        net = ipaddress.ip_network(n)
-        if net not in v4:
-            v4.append(net)
-    try:
-        txt6 = requests.get("https://www.cloudflare.com/ips-v6", timeout=4).text.split()
-        v6 = [ipaddress.ip_network(n.strip()) for n in txt6 if n.strip()]
-    except Exception:
-        pass
-    for n in CF_IPV6_LIST:
-        net = ipaddress.ip_network(n)
-        if net not in v6:
-            v6.append(net)
+    cached = cache_get("cf_ranges72", ttl=KEV_CACHE_TTL)
+    if isinstance(cached, dict) and cached.get("v4") and cached.get("v6"):
+        try:
+            return ([ipaddress.ip_network(n) for n in cached["v4"]],
+                    [ipaddress.ip_network(n) for n in cached["v6"]])
+        except ValueError:
+            pass
+
+    def _fetch(url, static):
+        nets = []
+        try:
+            txt = requests.get(url, timeout=4).text.split()
+            nets = [ipaddress.ip_network(n.strip()) for n in txt if n.strip()]
+        except Exception:
+            pass
+        for n in static:
+            net = ipaddress.ip_network(n)
+            if net not in nets:
+                nets.append(net)
+        return nets
+
+    v4 = _fetch("https://www.cloudflare.com/ips-v4", CF_IPV4_LIST)
+    v6 = _fetch("https://www.cloudflare.com/ips-v6", CF_IPV6_LIST)
+    cache_set("cf_ranges72", {"v4": [str(n) for n in v4], "v6": [str(n) for n in v6]})
     return v4, v6
 
 
@@ -434,7 +486,60 @@ def _extract_name_parts(rdn_seq):
     return ", ".join(out)
 
 
+def _parse_der_cert(der):
+    """Parse a DER certificate with `cryptography` (returns None if unavailable)."""
+    try:
+        from cryptography import x509
+        from cryptography.x509.oid import NameOID
+    except ImportError:
+        return None
+    try:
+        cert = x509.load_der_x509_certificate(der)
+        cn_attrs = cert.subject.get_attributes_for_oid(NameOID.COMMON_NAME)
+        cn = cn_attrs[0].value if cn_attrs else None
+        try:
+            san_ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+            sans = list(san_ext.value.get_values_for_type(x509.DNSName))
+        except Exception:
+            sans = []
+        not_after = getattr(cert, "not_valid_after_utc", None)
+        if not_after is None:
+            not_after = cert.not_valid_after.replace(tzinfo=timezone.utc)
+        return {
+            "cn": cn or (sans[0] if sans else None),
+            "sans": sans[:12],
+            "issuer": cert.issuer.rfc4514_string() or None,
+            "expires_in_days": (not_after - datetime.now(timezone.utc)).days,
+        }
+    except Exception:
+        return None
+
+
+def _tls_verified_fallback(host):
+    """Fallback when `cryptography` is missing: stdlib read on a verified connection."""
+    try:
+        ctx = ssl.create_default_context()
+        with socket.create_connection((host, 443), timeout=2.5) as sock:
+            with ctx.wrap_socket(sock, server_hostname=host) as ssock:
+                cert = ssock.getpeercert() or {}
+        cn = None
+        for rdn in cert.get("subject", ()):
+            for k, v in rdn:
+                if k == "commonName":
+                    cn = v
+        sans = [v for t, v in cert.get("subjectAltName", ()) if t == "DNS"]
+        issuer = _extract_name_parts(cert.get("issuer")) or None
+        exp = None
+        if cert.get("notAfter"):
+            exp = int((ssl.cert_time_to_seconds(cert["notAfter"]) - time.time()) // 86400)
+        return {"cn": cn or (sans[0] if sans else None), "sans": sans[:12],
+                "issuer": issuer, "expires_in_days": exp}
+    except Exception:
+        return None
+
+
 def audit_tls(host):
+    empty = {"version": "N/A", "cn": "N/A", "sans": [], "issuer": "N/A", "expires_in_days": None}
     ctx = ssl.create_default_context()
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
@@ -442,36 +547,23 @@ def audit_tls(host):
         with socket.create_connection((host, 443), timeout=2.5) as sock:
             with ctx.wrap_socket(sock, server_hostname=host) as ssock:
                 proto = ssock.version()
-                cert = ssock.getpeercert(binary_form=False) or {}
-                cn = None
-                for rdn in cert.get("subject", ()):
-                    for k, v in rdn:
-                        if str(k).lower() in ("commonname", "cn", "2.5.4.3") and v:
-                            cn = str(v)
-                sans = [str(val) for typ, val in cert.get("subjectAltName", ()) if str(typ).upper() == "DNS" and val]
-                if not cn and sans:
-                    cn = sans[0]
-                issuer = _extract_name_parts(cert.get("issuer")) or None
-                exp_days = None
-                not_after = cert.get("notAfter")
-                if not_after:
-                    cleaned = re.sub(r"\s+", " ", str(not_after)).strip()
-                    for fmt in ("%b %d %H:%M:%S %Y %Z", "%b %d %H:%M:%S %Y", "%Y-%m-%d %H:%M:%S"):
-                        try:
-                            dt = datetime.strptime(cleaned, fmt).replace(tzinfo=timezone.utc)
-                            exp_days = (dt - datetime.now(timezone.utc)).days
-                            break
-                        except ValueError:
-                            continue
-                return {
-                    "version": proto,
-                    "cn": cn or "N/A",
-                    "sans": sans[:12],
-                    "issuer": issuer or "N/A",
-                    "expires_in_days": exp_days,
-                }
+                der = ssock.getpeercert(binary_form=True)
     except Exception:
-        return {"version": "N/A", "cn": "N/A", "sans": [], "issuer": "N/A", "expires_in_days": None}
+        return empty
+
+    info = _parse_der_cert(der) if der else None
+    if info is None:
+        info = _tls_verified_fallback(host)
+    if info is None:
+        empty["version"] = proto or "N/A"
+        return empty
+    return {
+        "version": proto or "N/A",
+        "cn": info.get("cn") or "N/A",
+        "sans": info.get("sans") or [],
+        "issuer": info.get("issuer") or "N/A",
+        "expires_in_days": info.get("expires_in_days"),
+    }
 
 
 def format_tls_summary(tls_info):
@@ -538,7 +630,11 @@ async def resolve_cname_async(resolver, host):
                 if target:
                     out.append(str(target).rstrip("."))
             return out
-        return []
+
+        def _blocking():
+            return [c.rstrip(".") for c in sync_dns_records(host, "CNAME")]
+
+        return await asyncio.get_running_loop().run_in_executor(None, _blocking)
     except Exception:
         return []
 
@@ -603,52 +699,100 @@ def collect_passive_sources(domain):
     if isinstance(cached, dict):
         return {k: {h for h in v if is_valid_hostname(h, domain)} for k, v in cached.items()}
 
-    buckets = {
-        "crt.sh": set(),
-        "CertSpotter": set(),
-        "AlienVault OTX": set(),
-        "HackerTarget": set(),
-        "URLScan": set(),
+    def _clean(n):
+        return str(n).strip().lstrip("*.").rstrip(".").lower()
+
+    def src_crtsh():
+        out = set()
+        for e in get_json(f"https://crt.sh/?q=%25.{domain}&output=json", timeout=8) or []:
+            for n in str(e.get("name_value", "")).splitlines():
+                c = _clean(n)
+                if is_valid_hostname(c, domain):
+                    out.add(c)
+        return out
+
+    def src_certspotter():
+        out = set()
+        cs = get_json(
+            "https://api.certspotter.com/v1/issuances",
+            params={"domain": domain, "include_subdomains": "true", "expand": "dns_names"},
+            timeout=6,
+        )
+        for item in cs or []:
+            for n in item.get("dns_names", []):
+                c = _clean(n)
+                if is_valid_hostname(c, domain):
+                    out.add(c)
+        return out
+
+    def src_otx():
+        out = set()
+        otx = get_json(f"https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns", timeout=6)
+        for rec in (otx or {}).get("passive_dns", []):
+            c = _clean(rec.get("hostname", ""))
+            if is_valid_hostname(c, domain):
+                out.add(c)
+        return out
+
+    def src_hackertarget():
+        out = set()
+        ht = get_text(f"https://api.hackertarget.com/hostsearch/?q={domain}", timeout=6)
+        if ht and "error" not in ht.lower():
+            for line in ht.splitlines():
+                c = _clean(line.split(",")[0])
+                if is_valid_hostname(c, domain):
+                    out.add(c)
+        return out
+
+    def src_urlscan():
+        out = set()
+        us = get_json(f"https://urlscan.io/api/v1/search/?q=domain:{domain}&size=100", timeout=6)
+        for res in (us or {}).get("results", []):
+            c = _clean((res.get("page") or {}).get("domain", ""))
+            if is_valid_hostname(c, domain):
+                out.add(c)
+        return out
+
+    def src_anubis():
+        out = set()
+        data = get_json(f"https://jldc.me/anubis/subdomains/{domain}", timeout=8)
+        if isinstance(data, list):
+            for n in data:
+                c = _clean(n)
+                if is_valid_hostname(c, domain):
+                    out.add(c)
+        return out
+
+    def src_rapiddns():
+        out = set()
+        # RapidDNS free page (HTML scrape — best-effort)
+        try:
+            txt = get_text(f"https://rapiddns.io/subdomain/{domain}?full=1", timeout=8) or ""
+            for m in re.findall(r">([a-z0-9][a-z0-9.\-]*\." + re.escape(domain) + r")<", txt, re.I):
+                c = _clean(m)
+                if is_valid_hostname(c, domain):
+                    out.add(c)
+        except Exception:
+            pass
+        return out
+
+    tasks = {
+        "crt.sh": src_crtsh,
+        "CertSpotter": src_certspotter,
+        "AlienVault OTX": src_otx,
+        "HackerTarget": src_hackertarget,
+        "URLScan": src_urlscan,
+        "Anubis": src_anubis,
+        "RapidDNS": src_rapiddns,
     }
-
-    data = get_json(f"https://crt.sh/?q=%25.{domain}&output=json", timeout=8)
-    for e in data or []:
-        for n in str(e.get("name_value", "")).splitlines():
-            clean = n.strip().lstrip("*.").rstrip(".").lower()
-            if is_valid_hostname(clean, domain):
-                buckets["crt.sh"].add(clean)
-
-    cs = get_json(
-        "https://api.certspotter.com/v1/issuances",
-        params={"domain": domain, "include_subdomains": "true", "expand": "dns_names"},
-        timeout=6,
-    )
-    for item in cs or []:
-        for n in item.get("dns_names", []):
-            clean = n.strip().lstrip("*.").rstrip(".").lower()
-            if is_valid_hostname(clean, domain):
-                buckets["CertSpotter"].add(clean)
-
-    otx = get_json(f"https://otx.alienvault.com/api/v1/indicators/domain/{domain}/passive_dns", timeout=6)
-    for rec in (otx or {}).get("passive_dns", []):
-        hn = str(rec.get("hostname", "")).strip().rstrip(".").lower()
-        if is_valid_hostname(hn, domain):
-            buckets["AlienVault OTX"].add(hn)
-
-    ht = get_text(f"https://api.hackertarget.com/hostsearch/?q={domain}", timeout=6)
-    if ht and "error" not in ht.lower():
-        for line in ht.splitlines():
-            parts = line.split(",")
-            if parts:
-                hn = parts[0].strip().rstrip(".").lower()
-                if is_valid_hostname(hn, domain):
-                    buckets["HackerTarget"].add(hn)
-
-    us = get_json(f"https://urlscan.io/api/v1/search/?q=domain:{domain}&size=100", timeout=6)
-    for res in (us or {}).get("results", []):
-        pg = (res.get("page") or {}).get("domain", "").strip().rstrip(".").lower()
-        if is_valid_hostname(pg, domain):
-            buckets["URLScan"].add(pg)
+    buckets = {name: set() for name in tasks}
+    with ThreadPoolExecutor(max_workers=len(tasks)) as ex:
+        futs = {name: ex.submit(fn) for name, fn in tasks.items()}
+        for name, fut in futs.items():
+            try:
+                buckets[name] = fut.result(timeout=12)
+            except Exception:
+                pass
 
     serializable = {k: sorted(v) for k, v in buckets.items()}
     if any(serializable.values()):
@@ -665,19 +809,19 @@ def generate_smart_permutations(discovered_hosts, domain, cap=120):
                 if is_valid_dns_label(part) and len(part) <= 24:
                     labels.add(part.lower())
 
-    env_suffixes = ["dev", "stage", "staging", "test", "beta", "old", "api", "admin", "internal"]
+    env_suffixes = [
+        "dev", "stage", "staging", "test", "beta", "old", "api", "admin", "internal",
+        "prod", "uat", "qa", "sandbox", "demo", "cdn", "static", "assets", "mail", "vpn",
+    ]
     perms = set()
-    for lbl in sorted(labels)[:25]:
+    for lbl in sorted(labels)[:30]:
         for sfx in env_suffixes:
             if lbl != sfx:
-                c1 = f"{lbl}-{sfx}.{domain}"
-                c2 = f"{sfx}-{lbl}.{domain}"
-                if is_valid_hostname(c1, domain):
-                    perms.add(c1)
-                if is_valid_hostname(c2, domain):
-                    perms.add(c2)
-        if lbl in ("dev", "api", "mail", "stage", "test"):
-            for alt in ("dev", "stage", "staging", "test", "old", "beta"):
+                for cand in (f"{lbl}-{sfx}.{domain}", f"{sfx}-{lbl}.{domain}", f"{lbl}{sfx}.{domain}"):
+                    if is_valid_hostname(cand, domain):
+                        perms.add(cand)
+        if lbl in ("dev", "api", "mail", "stage", "test", "admin", "cdn"):
+            for alt in ("dev", "stage", "staging", "test", "old", "beta", "prod", "uat"):
                 if alt != lbl:
                     c3 = f"{alt}.{domain}"
                     if is_valid_hostname(c3, domain):
@@ -688,6 +832,83 @@ def generate_smart_permutations(discovered_hosts, domain, cap=120):
 
 
 # ====================== TECH & WORDPRESS DETECTION ======================
+def extract_paths_from_robots_and_sitemap(domain, timeout=4):
+    """Harvest Disallow/Allow paths from robots.txt and <loc> from sitemap.xml."""
+    paths = []
+    seen = set()
+    try:
+        robots = get_text(f"https://{domain}/robots.txt", timeout=timeout) or ""
+        for line in robots.splitlines():
+            m = re.match(r"(?i)^\s*(?:disallow|allow)\s*:\s*(/\S*)", line)
+            if m:
+                p = m.group(1).strip().split("?")[0].rstrip("/")
+                if p and p != "/" and len(p) > 1 and p not in seen:
+                    seen.add(p)
+                    paths.append(p.lstrip("/"))
+    except Exception:
+        pass
+    try:
+        sm = get_text(f"https://{domain}/sitemap.xml", timeout=timeout) or ""
+        for loc in re.findall(r"<loc>\s*(https?://[^<]+)\s*</loc>", sm, re.I):
+            try:
+                from urllib.parse import urlparse
+                path = urlparse(loc).path
+            except Exception:
+                continue
+            path = path.split("?")[0].rstrip("/")
+            if path and path != "/" and path not in seen:
+                seen.add(path)
+                paths.append(path.lstrip("/"))
+            if len(paths) >= 40:
+                break
+    except Exception:
+        pass
+    return paths[:40]
+
+
+def extract_endpoints_from_html(html_text, domain=None, limit=40):
+    """Best-effort extraction of interesting paths / API routes from HTML + inline JS."""
+    if not html_text:
+        return []
+    found = []
+    seen = set()
+    # Absolute and relative paths that look like endpoints
+    patterns = [
+        r'["\']((?:https?://[^"\']+)?/[a-zA-Z0-9_\-./]{2,80})["\']',
+        r'["\'](/api/[a-zA-Z0-9_\-./]{1,60})["\']',
+        r'["\'](/[a-zA-Z0-9_\-]+/(?:v\d+/)?[a-zA-Z0-9_\-./]{1,50})["\']',
+        r'(?:href|src|action)=["\'](/[^"\']{2,80})["\']',
+    ]
+    for pat in patterns:
+        for m in re.finditer(pat, html_text):
+            raw = m.group(1).strip()
+            if raw.startswith("http"):
+                # keep only same-domain paths
+                if domain and domain not in raw.lower():
+                    continue
+                try:
+                    from urllib.parse import urlparse
+                    path = urlparse(raw).path
+                except Exception:
+                    continue
+            else:
+                path = raw
+            path = path.split("?")[0].split("#")[0].strip()
+            if not path.startswith("/") or path == "/" or len(path) < 3:
+                continue
+            # skip static assets
+            if re.search(r"\.(css|js|png|jpg|jpeg|gif|svg|ico|woff2?|ttf|map)(/|$)", path, re.I):
+                continue
+            key = path.lower().rstrip("/")
+            if key in seen:
+                continue
+            seen.add(key)
+            found.append(path.lstrip("/"))
+            if len(found) >= limit:
+                return found
+    return found
+
+
 def detect_tech_from_response(headers, html_text, extra_blobs=None):
     hdr_lines = [f"{k}: {v}" for k, v in (headers or {}).items()]
     cookies = [v for k, v in (headers or {}).items() if k.lower() == "set-cookie"]
@@ -821,7 +1042,7 @@ async def resolve_and_classify_subdomains(
                 try:
                     async with session.get(url, allow_redirects=False, ssl=False) as resp:
                         status_code = resp.status
-                        body = await resp.read()
+                        body = await resp.content.read(256 * 1024)
                         txt = body.decode("utf-8", errors="ignore")[:80000]
                         tm = TITLE_RE.search(txt)
                         if tm:
@@ -860,28 +1081,30 @@ async def resolve_and_classify_subdomains(
 
 # ====================== SMART DIRECTORY ENGINE + FINGERPRINTING ======================
 def build_target_paths(host_techs, mode="fast", full_wordlist=False, max_paths=0):
+    paths = []
     if full_wordlist:
         for p in FULL_PATH_WORDLIST_CANDIDATES:
             if p.exists() and p.is_file():
-                items = []
                 for line in p.read_text(encoding="utf-8", errors="ignore").splitlines():
                     w = line.strip().lstrip("/")
                     if w and not w.startswith("#") and " " not in w:
-                        items.append(w)
-                items = list(dict.fromkeys(items))
-                return items[:max_paths] if max_paths > 0 else items
+                        paths.append(w)
+                break
+    else:
+        paths = list(FAST_CORE_PATHS) if mode == "fast" else list(dict.fromkeys(
+            p for grp in CATEGORIZED_PATHS.values() for p in grp
+        ))
 
-    paths = list(FAST_CORE_PATHS) if mode == "fast" else list(dict.fromkeys(
-        p for grp in CATEGORIZED_PATHS.values() for p in grp
-    ))
+    # Always append tech-specific paths (even with full wordlist)
     for t in host_techs or []:
         for extra in TECH_EXTRA_PATHS.get(t.get("name", ""), []):
             if extra not in paths:
                 paths.append(extra)
 
+    paths = list(dict.fromkeys(paths))
     if max_paths > 0:
         paths = paths[:max_paths]
-    elif mode == "fast":
+    elif mode == "fast" and not full_wordlist:
         paths = paths[:120]
     return paths
 
@@ -894,8 +1117,74 @@ def _fingerprint_body(body_bytes):
     return digest, title
 
 
-async def scan_host_directories_async(session, host, paths, http_sem):
-    base_url = f"https://{host}/"
+def verify_content(path, status, body):
+    """True = content confirmed, False = soft-404 / fake hit, None = cannot verify."""
+    if status != 200:
+        return None
+    p = path.lower().rstrip("/")
+    head = body[:4096].decode("utf-8", errors="ignore")
+    if p.endswith(".git/head"):
+        return head.lstrip().startswith("ref:")
+    if p.endswith(".env") or p.endswith(".env.example"):
+        return bool(re.search(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", head, re.M))
+    if p.endswith(("swagger.json", "openapi.json")):
+        return '"swagger"' in head or '"openapi"' in head
+    if p.endswith("robots.txt"):
+        return bool(re.search(r"user-agent|disallow|sitemap", head, re.I))
+    if p.endswith(("sitemap.xml", "sitemap_index.xml")):
+        return "<urlset" in head or "<sitemapindex" in head
+    if p.endswith(("wp-config.php", "wp-config.php.bak")):
+        return "DB_NAME" in head or "DB_PASSWORD" in head
+    if p.endswith(".sql"):
+        return bool(re.search(r"CREATE TABLE|INSERT INTO|DROP TABLE", head, re.I))
+    if p.endswith(".zip"):
+        return body[:2] == b"PK"
+    if p.endswith("composer.json"):
+        return '"require"' in head or '"name"' in head
+    return None
+
+
+def dedupe_host_findings(findings):
+    """Per-host noise filter keyed on (status, size, hash) — not on size alone."""
+    sig = Counter((f["status"], f["size"], f["hash"]) for f in findings)
+    clean, removed = [], 0
+    for f in findings:
+        if f.get("verified") is True:
+            clean.append(f)
+            continue
+        if f["status"] in (403, 200) and sig[(f["status"], f["size"], f["hash"])] >= 3:
+            removed += 1
+            continue
+        clean.append(f)
+    return clean, removed
+
+
+async def scan_host_directories_async(session, host, paths, http_sem, preferred_scheme=None):
+    """Directory scan with HTTP/HTTPS awareness.
+    Tries preferred_scheme first (if given), otherwise probes https then http.
+    """
+    schemes = []
+    if preferred_scheme in ("https", "http"):
+        schemes.append(preferred_scheme)
+    for s in ("https", "http"):
+        if s not in schemes:
+            schemes.append(s)
+
+    base_url = None
+    for scheme in schemes:
+        candidate = f"{scheme}://{host}/"
+        try:
+            async with http_sem:
+                async with session.get(candidate, allow_redirects=False, ssl=False) as r:
+                    # any response (even 4xx/5xx) means the scheme is reachable
+                    _ = r.status
+                    base_url = candidate
+                    break
+        except Exception:
+            continue
+    if base_url is None:
+        return [], 0
+
     baselines = []
     for probe in (f"__p71_{random.randint(10**6, 10**7)}__", f"__p71_{random.randint(10**6, 10**7)}__.html"):
         try:
@@ -907,12 +1196,16 @@ async def scan_host_directories_async(session, host, paths, http_sem):
         except Exception:
             pass
 
-    def is_noise(st, sz, hsh, ttl, loc):
+    def is_noise(st, sz, hsh, ttl, loc, path):
+        # High-value paths are never treated as pure noise by hash alone
+        high_value = any(k in path.lower() for k in (".env", ".git", "backup", "wp-config", "swagger", "robots.txt", "sitemap"))
         for bst, bsz, bhsh, bttl, bloc in baselines:
             if st == bst:
-                if hsh == bhsh or (loc and bloc and loc == bloc):
+                if loc and bloc and loc == bloc:
                     return True
-                if abs(sz - bsz) <= 30 and ttl == bttl:
+                if hsh == bhsh and not high_value:
+                    return True
+                if abs(sz - bsz) <= 30 and ttl == bttl and not high_value:
                     return True
         return False
 
@@ -927,17 +1220,34 @@ async def scan_host_directories_async(session, host, paths, http_sem):
                 async with session.get(target, allow_redirects=False, ssl=False) as resp:
                     if resp.status not in (200, 201, 204, 301, 302, 307, 308, 401, 403):
                         return
-                    body = await resp.read()
+                    # Cap body size to avoid loading huge responses into memory
+                    body = await resp.content.read(512 * 1024)
                     sz = len(body)
+                    # Prefer Content-Length when available for size reporting
+                    try:
+                        cl = resp.headers.get("Content-Length")
+                        if cl and cl.isdigit():
+                            sz = int(cl)
+                    except Exception:
+                        pass
+                    verified = verify_content(p, resp.status, body)
+                    if verified is False:
+                        filtered_noise += 1
+                        return
                     hsh, ttl = _fingerprint_body(body)
                     loc = resp.headers.get("Location", "")
-                    if is_noise(resp.status, sz, hsh, ttl, loc):
+                    if is_noise(resp.status, sz, hsh, ttl, loc, p):
                         filtered_noise += 1
                         return
                     risk = "HIGH" if any(k in p.lower() for k in (".env", ".git", "backup", "config", "wp-config", "swagger", "actuator")) else (
                         "MEDIUM" if resp.status in (200, 401, 403) else "LOW"
                     )
-                    confidence = "HIGH" if resp.status == 200 else ("MEDIUM" if resp.status in (301, 302, 401) else "LOW")
+                    if verified is True:
+                        confidence = "HIGH"
+                    elif resp.status in (200, 301, 302, 401):
+                        confidence = "MEDIUM"
+                    else:
+                        confidence = "LOW"
                     findings.append({
                         "host": host,
                         "url": target,
@@ -949,6 +1259,7 @@ async def scan_host_directories_async(session, host, paths, http_sem):
                         "redirect": loc,
                         "risk": risk,
                         "confidence": confidence,
+                        "verified": verified,
                         "evidence": f"HTTP {resp.status}, {sz}B, title='{ttl or '-'}', hash={hsh}",
                     })
         except Exception:
@@ -956,29 +1267,19 @@ async def scan_host_directories_async(session, host, paths, http_sem):
 
     await asyncio.gather(*(check_path(p) for p in paths), return_exceptions=True)
 
-    c403_sizes = Counter(f["size"] for f in findings if f["status"] == 403)
-    c200_sizes = Counter(f["size"] for f in findings if f["status"] == 200)
-
-    clean = []
-    for f in findings:
-        if f["status"] == 403 and c403_sizes[f["size"]] >= 2:
-            filtered_noise += 1
-            continue
-        if f["status"] == 200 and c200_sizes[f["size"]] >= 3:
-            filtered_noise += 1
-            continue
-        clean.append(f)
-
-    return clean, filtered_noise
+    clean, removed = dedupe_host_findings(findings)
+    return clean, filtered_noise + removed
 
 
 def filter_cross_host_403_noise(findings):
-    """Filter identical-size 403 responses repeated across multiple hosts (e.g., backup.zip 41294B)."""
-    c403_global = Counter(f["size"] for f in findings if f.get("status") == 403)
-    kept = []
-    removed = 0
+    """Drop 403 responses whose (size, hash) repeats on >=3 different hosts (generic WAF/edge page)."""
+    hosts_by_sig = {}
     for f in findings:
-        if f.get("status") == 403 and c403_global[f.get("size")] >= 2:
+        if f.get("status") == 403:
+            hosts_by_sig.setdefault((f.get("size"), f.get("hash")), set()).add(f.get("host"))
+    kept, removed = [], 0
+    for f in findings:
+        if f.get("status") == 403 and len(hosts_by_sig[(f.get("size"), f.get("hash"))]) >= 3:
             removed += 1
             continue
         kept.append(f)
@@ -1009,9 +1310,8 @@ def is_valid_cve(cid):
     m = re.match(r"^CVE-(\d{4})-(\d+)$", str(cid or "").strip(), re.I)
     if not m:
         return False
-    yr = int(m.group(1))
-    num = int(m.group(2))
-    return 1999 <= yr <= 2026 and 1 <= num <= 999999
+    yr, num = int(m.group(1)), int(m.group(2))
+    return 1999 <= yr <= datetime.now().year + 1 and 1 <= num <= 9999999
 
 
 def load_kev_set():
@@ -1029,64 +1329,167 @@ def load_kev_set():
     return kev
 
 
-def query_osv_for_tech(key, ver=None, limit=5):
-    payload = {"package": {"name": key.lower()}}
-    if ver:
-        payload["version"] = ver
-    data = post_json("https://api.osv.dev/v1/query", payload, timeout=6)
-    cves = []
+def _cve_sort_key(c, kev):
+    p = re.findall(r"\d+", c)
+    return (c in kev, int(p[0]), int(p[1]))
+
+
+def _query_nvd(vendor, product, ver):
+    ck = f"nvd72:{vendor}:{product}:{ver}"
+    cached = cache_get(ck, ttl=86400 * 3)
+    if isinstance(cached, list):
+        return cached
+    headers = dict(UA)
+    if os.environ.get("NVD_API_KEY"):
+        headers["apiKey"] = os.environ["NVD_API_KEY"]
+    try:
+        r = requests.get(
+            "https://services.nvd.nist.gov/rest/json/cves/2.0",
+            params={"cpeName": f"cpe:2.3:a:{vendor}:{product}:{ver}:*:*:*:*:*:*:*", "resultsPerPage": 200},
+            headers=headers, timeout=12,
+        )
+        if r.status_code != 200:
+            return []
+        out = []
+        for v in r.json().get("vulnerabilities", []):
+            c = v.get("cve", {})
+            cid = str(c.get("id", "")).upper()
+            if c.get("vulnStatus") == "Rejected" or not is_valid_cve(cid):
+                continue
+            out.append(cid)
+        cache_set(ck, out)
+        return out
+    except Exception as e:
+        vprint(Fore.LIGHTBLACK_EX + f"    [!] NVD error ({product} {ver}): {e}")
+        return []
+
+
+def _query_osv(eco, name, ver):
+    data = post_json(
+        "https://api.osv.dev/v1/query",
+        {"package": {"name": name, "ecosystem": eco}, "version": ver},
+        timeout=6,
+    )
+    out = []
     for v in (data or {}).get("vulns") or []:
         for a in [v.get("id", "")] + (v.get("aliases") or []):
             u = str(a).upper()
-            if is_valid_cve(u) and u not in cves:
-                cves.append(u)
-    cves.sort(key=lambda x: tuple(int(p) for p in re.findall(r"\d+", x)), reverse=True)
-    return cves[:limit], bool(ver and cves)
+            if is_valid_cve(u) and u not in out:
+                out.append(u)
+    return out
+
+
+def _looks_like_real_version(ver):
+    """Reject single-digit / asset cache versions that are not real package versions."""
+    if not ver:
+        return False
+    s = str(ver).strip()
+    if not VERSION_RE.match(s):
+        return False
+    parts = s.split(".")
+    # reject pure cache-busting values like "1", "8", "2024"
+    if len(parts) == 1 and (len(parts[0]) <= 2 or parts[0].startswith("20")):
+        return False
+    return True
+
+
+def query_osv_for_tech(key, ver=None, limit=5):
+    """Query CVE sources for a component+version.
+    Returns (cve_list, query_was_version_specific).
+    A non-empty list means the source *reported* CVEs for that version query —
+    it does NOT prove the instance is exploitable. Always treat as needs-manual-verify.
+    """
+    k = (key or "").lower()
+    if not _looks_like_real_version(ver):
+        return [], False
+    if k in OSV_ECOSYSTEMS:
+        eco, name = OSV_ECOSYSTEMS[k]
+        cves = _query_osv(eco, name, ver)
+        version_queried = True
+    elif k in NVD_CPE:
+        vendor, product = NVD_CPE[k]
+        cves = _query_nvd(vendor, product, ver)
+        version_queried = True
+    else:
+        return [], False
+    kev = load_kev_set()
+    cves = sorted(set(cves), key=lambda c: _cve_sort_key(c, kev), reverse=True)
+    return cves[:limit], version_queried and bool(cves)
 
 
 def build_cves_and_findings(techs, wp_core, wp_plugins, kev_set):
+    """Build CVE rows with honest status tags.
+    STATUS tags:
+      VERSION_QUERY  – sent specific version to OSV/NVD and received hits (still needs manual verify)
+      ASSET_VER      – version came from asset ?ver= (low reliability)
+      NO_VERSION     – skipped (should not appear)
+    Confidence is capped: never claim confirmed vulnerability without affected-range proof.
+    """
     cve_rows = []
+
+    def _row(component, cves, version_queried, evidence, source_kind="signature"):
+        has_kev = any(c in kev_set for c in cves)
+        # Honest tags — never "VER" / "CONFIRMED"
+        if source_kind == "asset_ver":
+            tag = "ASSET_VER_QUERY"
+            confidence = "LOW"
+            risk = "MEDIUM" if has_kev else "LOW"
+        elif version_queried:
+            tag = "VERSION_QUERY"
+            confidence = "MEDIUM" if has_kev else "LOW"
+            risk = "HIGH" if has_kev else "MEDIUM"
+        else:
+            tag = "UNVERIFIED"
+            confidence = "LOW"
+            risk = "LOW"
+        return {
+            "component": component,
+            "status_tag": tag,
+            "cves": [f"{c}*KEV*" if c in kev_set else c for c in cves],
+            "risk": risk,
+            "confidence": confidence,
+            "evidence": evidence + " | Manual verification required (affected-range not fully validated)",
+        }
+
     for t in techs:
         k = t.get("cve_key")
         if not k:
             continue
         ver = t.get("version")
-        cves, exact_ver = query_osv_for_tech(k, ver, limit=5)
+        cves, version_queried = query_osv_for_tech(k, ver, limit=5)
         if cves:
-            tag = "VER" if exact_ver else "UNVERIFIED-RANGE"
-            risk = "HIGH" if any(c in kev_set for c in cves) else ("MEDIUM" if exact_ver else "LOW")
-            cve_rows.append({
-                "component": f"{t['name']} {ver or ''}".strip(),
-                "status_tag": tag,
-                "cves": [f"{c}*KEV*" if c in kev_set else c for c in cves],
-                "risk": risk,
-                "confidence": "HIGH" if exact_ver else "LOW",
-                "evidence": f"Detected {t['name']} version={ver or 'unknown'} via response signature",
-            })
+            cve_rows.append(_row(
+                f"{t['name']} {ver or ''}".strip(),
+                cves,
+                version_queried,
+                f"Detected {t['name']} version={ver or 'unknown'} via response signature",
+                source_kind="signature",
+            ))
 
     if wp_core:
-        cves, exact_ver = query_osv_for_tech("wordpress", wp_core, limit=5)
+        cves, version_queried = query_osv_for_tech("wordpress", wp_core, limit=5)
         if cves:
-            cve_rows.append({
-                "component": f"WordPress {wp_core}",
-                "status_tag": "VER" if exact_ver else "UNVERIFIED-RANGE",
-                "cves": [f"{c}*KEV*" if c in kev_set else c for c in cves],
-                "risk": "HIGH" if any(c in kev_set for c in cves) else "MEDIUM",
-                "confidence": "HIGH" if exact_ver else "MEDIUM",
-                "evidence": f"WordPress meta generator version {wp_core}",
-            })
+            cve_rows.append(_row(
+                f"WordPress {wp_core}",
+                cves,
+                version_queried,
+                f"WordPress meta generator version {wp_core}",
+                source_kind="signature",
+            ))
 
+    # Only query plugins that have a real-looking version; skip pure asset cache values
     for slug, pver in list((wp_plugins or {}).items())[:6]:
-        cves, exact_ver = query_osv_for_tech(slug, pver, limit=3)
+        if not _looks_like_real_version(pver):
+            continue
+        cves, version_queried = query_osv_for_tech(slug, pver, limit=3)
         if cves:
-            cve_rows.append({
-                "component": f"WP Plugin {slug} {pver or ''}".strip(),
-                "status_tag": "VER" if exact_ver else "UNVERIFIED-RANGE",
-                "cves": [f"{c}*KEV*" if c in kev_set else c for c in cves],
-                "risk": "MEDIUM" if exact_ver else "LOW",
-                "confidence": "MEDIUM" if exact_ver else "LOW",
-                "evidence": f"Plugin asset reference wp-content/plugins/{slug}",
-            })
+            cve_rows.append(_row(
+                f"WP Plugin {slug} {pver}".strip(),
+                cves,
+                version_queried,
+                f"Plugin asset reference wp-content/plugins/{slug}?ver={pver}",
+                source_kind="asset_ver",
+            ))
 
     return cve_rows
 
@@ -1130,6 +1533,9 @@ def write_html_report(html_path, report):
     dns_info = report.get("dns_email", {})
     exp_val = tls.get("expires_in_days")
     exp_disp = f"{exp_val}d" if exp_val is not None else "N/A"
+    origin_strong = len((report.get("origin_candidates") or {}).get("strong") or [])
+    origin_weak = len((report.get("origin_candidates") or {}).get("weak_filtered") or [])
+    high_conf_findings = sum(1 for f in report.get("findings", []) if f.get("confidence") == "HIGH")
     doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -1143,6 +1549,7 @@ th, td {{ border: 1px solid #334155; padding: 8px 10px; text-align: left; font-s
 th {{ background: #0f172a; color: #93c5fd; }}
 a {{ color: #7dd3fc; }}
 .box {{ background: #1e293b; padding: 14px; border-radius: 6px; margin-bottom: 20px; border: 1px solid #334155; }}
+.note {{ color: #94a3b8; font-size: 12px; margin-top: 8px; }}
 </style>
 </head>
 <body>
@@ -1150,7 +1557,9 @@ a {{ color: #7dd3fc; }}
 <div class="box">
   <strong>Mode:</strong> {html.escape(report['mode'])} | <strong>Elapsed:</strong> {report['elapsed_seconds']}s<br>
   <strong>TLS:</strong> {html.escape(str(tls.get('version') or 'N/A'))} | <strong>CN:</strong> {html.escape(str(tls.get('cn') or 'N/A'))} | <strong>Issuer:</strong> {html.escape(str(tls.get('issuer') or 'N/A'))} | <strong>Expires in:</strong> {html.escape(exp_disp)}<br>
-  <strong>SPF:</strong> {html.escape(str(dns_info.get('spf')))} | <strong>DMARC:</strong> {html.escape(str(dns_info.get('dmarc')))} | <strong>CAA:</strong> {html.escape(', '.join(dns_info.get('caa') or []) or 'None')}
+  <strong>SPF:</strong> {html.escape(str(dns_info.get('spf')))} | <strong>DMARC:</strong> {html.escape(str(dns_info.get('dmarc')))} | <strong>CAA:</strong> {html.escape(', '.join(dns_info.get('caa') or []) or 'None')}<br>
+  <strong>Summary:</strong> Subdomains={len(sub_rows)} | Findings={len(rows_html)} (HIGH conf={high_conf_findings}) | Possible origin IPs={origin_strong} | CDN/edge={origin_weak} | CVE components={len(cve_rows_html)}
+  <div class="note">All findings require manual verification. Origin candidates are never treated as confirmed without extra evidence.</div>
 </div>
 <h2>Subdomains ({len(sub_rows)})</h2>
 <table><tr><th>Host</th><th>Category</th><th>IPs</th><th>Tech</th><th>Source</th></tr>{''.join(sub_rows)}</table>
@@ -1162,14 +1571,20 @@ a {{ color: #7dd3fc; }}
     Path(html_path).write_text(doc, encoding="utf-8")
 
 
+def _md_cell(val):
+    """Escape pipe and newlines so Markdown tables stay intact."""
+    s = str(val if val is not None else "")
+    return s.replace("|", "\\|").replace("\n", " ").replace("\r", "")
+
+
 def write_markdown_report(md_path, report):
     tls = report.get("tls", {})
     exp_val = tls.get("expires_in_days")
     exp_disp = f"{exp_val}d" if exp_val is not None else "N/A"
     lines = [
-        f"# Paplikon 7.1 EASM Report: {report['domain']}",
-        f"- **Mode:** {report['mode']} | **Elapsed:** {report['elapsed_seconds']}s",
-        f"- **TLS:** {tls.get('version') or 'N/A'} | **CN:** {tls.get('cn') or 'N/A'} | **Expires in:** {exp_disp}",
+        f"# Paplikon 7.1 EASM Report: {_md_cell(report['domain'])}",
+        f"- **Mode:** {_md_cell(report['mode'])} | **Elapsed:** {report['elapsed_seconds']}s",
+        f"- **TLS:** {_md_cell(tls.get('version') or 'N/A')} | **CN:** {_md_cell(tls.get('cn') or 'N/A')} | **Expires in:** {exp_disp}",
         "",
         "## Subdomains",
         "| Host | Category | IPs | Tech |",
@@ -1177,7 +1592,10 @@ def write_markdown_report(md_path, report):
     ]
     for s in report.get("subdomains", []):
         t_str = ", ".join(x["name"] for x in s.get("techs", [])) or "-"
-        lines.append(f"| {s['host']} | {s['category']} | {', '.join(s.get('ips', [])) or '-'} | {t_str} |")
+        lines.append(
+            f"| {_md_cell(s['host'])} | {_md_cell(s['category'])} | "
+            f"{_md_cell(', '.join(s.get('ips', [])) or '-')} | {_md_cell(t_str)} |"
+        )
 
     lines.extend([
         "",
@@ -1186,7 +1604,10 @@ def write_markdown_report(md_path, report):
         "|---|---|---|---|---|",
     ])
     for f in report.get("findings", []):
-        lines.append(f"| {f['url']} | {f['status']} | {f['risk']} | {f['confidence']} | {f['evidence']} |")
+        lines.append(
+            f"| {_md_cell(f['url'])} | {f['status']} | {_md_cell(f['risk'])} | "
+            f"{_md_cell(f['confidence'])} | {_md_cell(f['evidence'])} |"
+        )
 
     lines.extend([
         "",
@@ -1195,7 +1616,10 @@ def write_markdown_report(md_path, report):
         "|---|---|---|---|",
     ])
     for c in report.get("cve_intelligence", []):
-        lines.append(f"| {c['component']} | {c['status_tag']} | {c['risk']} | {', '.join(c['cves'])} |")
+        lines.append(
+            f"| {_md_cell(c['component'])} | {_md_cell(c['status_tag'])} | "
+            f"{_md_cell(c['risk'])} | {_md_cell(', '.join(c['cves']))} |"
+        )
 
     Path(md_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
 
@@ -1240,6 +1664,15 @@ async def run_easm_async(args):
         if is_valid_hostname(ph, domain):
             cand_sources.setdefault(ph, "permutation")
 
+    # Enforce scope on every candidate host (not only the root domain)
+    scope_set = load_scope(args.scope) if args.scope else None
+    if scope_set is not None:
+        before = len(cand_sources)
+        cand_sources = {h: o for h, o in cand_sources.items() if domain_in_scope(h, scope_set)}
+        dropped = before - len(cand_sources)
+        if dropped:
+            print(Fore.YELLOW + f"  [scope] Dropped {dropped} out-of-scope candidates")
+
     resolved_map, wildcard_ips = await resolve_and_classify_subdomains(
         cand_sources,
         cf_nets=cf_nets,
@@ -1269,15 +1702,22 @@ async def run_easm_async(args):
     root_techs = list(root_info.get("techs", []))
 
     wp_core, wp_plugins, wp_themes = None, {}, {}
+    extracted_endpoints = []
     try:
         r0 = requests.get(f"https://{domain}", headers=UA, timeout=4, verify=False, allow_redirects=True)
-        extra_techs = detect_tech_from_response(r0.headers, (r0.text or "")[:120000])
+        root_html = (r0.text or "")[:120000]
+        extra_techs = detect_tech_from_response(r0.headers, root_html)
         seen_names = {x["name"] for x in root_techs}
         for et in extra_techs:
             if et["name"] not in seen_names:
                 root_techs.append(et)
                 seen_names.add(et["name"])
-        wp_core, wp_plugins, wp_themes = detect_wordpress_components((r0.text or "")[:120000])
+        wp_core, wp_plugins, wp_themes = detect_wordpress_components(root_html)
+        extracted_endpoints = extract_endpoints_from_html(root_html, domain=domain, limit=35)
+        # Merge robots.txt / sitemap.xml paths
+        for p in extract_paths_from_robots_and_sitemap(domain):
+            if p not in extracted_endpoints:
+                extracted_endpoints.append(p)
     except Exception:
         pass
 
@@ -1287,20 +1727,44 @@ async def run_easm_async(args):
             print(Fore.MAGENTA + f"  [{t['category']}] {t['name']}{' ' + t['version'] if t.get('version') else ''}")
         print()
 
+    if extracted_endpoints:
+        print(Fore.MAGENTA + f"=== JS/HTML ENDPOINTS EXTRACTED ({len(extracted_endpoints)}) ===")
+        for ep in extracted_endpoints[:12]:
+            print(Fore.MAGENTA + f"  /{ep}")
+        if len(extracted_endpoints) > 12:
+            print(Fore.LIGHTBLACK_EX + f"  ... ({len(extracted_endpoints) - 12} more)")
+        print()
+
     if wp_core or wp_plugins or wp_themes:
         print(Fore.MAGENTA + "=== WORDPRESS COMPONENTS (strict attribution) ===")
         if wp_core:
             print(Fore.MAGENTA + f"  Core: {wp_core}")
         for slug, ver in sorted(wp_plugins.items()):
-            print(Fore.MAGENTA + f"  Plugin: {slug} ({ver if ver else 'ver unknown'})")
+            if ver and _looks_like_real_version(ver):
+                vlabel = ver
+            elif ver:
+                vlabel = f"asset-ver={ver} (unreliable)"
+            else:
+                vlabel = "ver unknown"
+            print(Fore.MAGENTA + f"  Plugin: {slug} ({vlabel})")
         for slug, ver in sorted(wp_themes.items()):
-            print(Fore.MAGENTA + f"  Theme: {slug} ({ver if ver else 'ver unknown'})")
+            if ver and _looks_like_real_version(ver):
+                vlabel = ver
+            elif ver:
+                vlabel = f"asset-ver={ver} (unreliable)"
+            else:
+                vlabel = "ver unknown"
+            print(Fore.MAGENTA + f"  Theme: {slug} ({vlabel})")
         print()
 
     wpscan_out = run_wpscan_if_requested(domain, args.wpscan)
 
     cat_counts = Counter(info["category"] for info in resolved_map.values())
     print(Fore.CYAN + f"=== SMART SUBDOMAIN ENGINE ({len(resolved_map)} resolved, wildcard: {len(wildcard_ips)}) ===")
+    # Passive source statistics
+    src_stats = {name: len(hosts) for name, hosts in (passive_buckets or {}).items() if hosts}
+    if src_stats:
+        print(Fore.CYAN + "  Sources: " + ", ".join(f"{k}={v}" for k, v in sorted(src_stats.items(), key=lambda x: -x[1])))
     print(Fore.CYAN + "  Categories: " + ", ".join(f"{k}={v}" for k, v in sorted(cat_counts.items())))
     for h, info in sorted(resolved_map.items())[:25]:
         t_list = ", ".join(x["name"] for x in info.get("techs", [])) or "-"
@@ -1314,7 +1778,8 @@ async def run_easm_async(args):
         if info.get("category") in ("Live HTTP/HTTPS", "Cloudflare protected", "Redirect")
     ]
     live_hosts.sort(key=lambda x: (0 if x == domain else 1, x))
-    host_cap = 5 if args.mode == "fast" else 25
+    # Fast: prioritize root + a few live hosts. Deep: broader coverage.
+    host_cap = 8 if args.mode == "fast" else 30
     scan_hosts = live_hosts[:host_cap] if not args.no_paths else []
 
     all_findings = []
@@ -1330,7 +1795,17 @@ async def run_easm_async(args):
                     break
                 h_techs = resolved_map.get(h, {}).get("techs") or root_techs
                 p_list = build_target_paths(h_techs, mode=args.mode, full_wordlist=args.full_wordlist, max_paths=args.max_paths)
-                f_list, noise_cnt = await scan_host_directories_async(session, h, p_list, http_sem)
+                # Merge JS/HTML-extracted endpoints for the root host
+                if h == domain and extracted_endpoints:
+                    for ep in extracted_endpoints:
+                        if ep not in p_list:
+                            p_list.append(ep)
+                    if args.max_paths > 0:
+                        p_list = p_list[: args.max_paths]
+                # Prefer https when the host was classified as live; function still falls back to http
+                f_list, noise_cnt = await scan_host_directories_async(
+                    session, h, p_list, http_sem, preferred_scheme="https"
+                )
                 all_findings.extend(f_list)
                 total_filtered_noise += noise_cnt
 
@@ -1354,16 +1829,36 @@ async def run_easm_async(args):
             seen_ips.add(ip)
             asn = asn_cache.get(ip) or ripe_asn(ip)
             db = internetdb(ip)
+            ports = db.get("ports", []) or []
+            # Heuristic score — never claims "confirmed origin"
+            score = 30 + min(len(ports) * 4, 25)
+            if any(p in ports for p in (80, 443, 8080, 8443)):
+                score += 8
+            if is_cf_ip(ip, cf_nets) or is_excluded_origin_asn(asn):
+                label = "cdn_edge"
+                score = 5
+                conf = "LOW"
+            else:
+                # Shared hosting / cloud ASNs get lower confidence
+                low = (asn or "").upper()
+                if any(x in low for x in ("DIGITALOCEAN", "LINODE", "HETZNER", "OVH", "AMAZON", "GOOGLE", "MICROSOFT", "AZURE")):
+                    label = "possible_origin_cloud"
+                    conf = "MEDIUM"
+                    score = max(score - 10, 15)
+                else:
+                    label = "possible_origin"
+                    conf = "MEDIUM" if len(ports) >= 2 else "LOW"
             row = {
                 "ip": ip,
                 "host": h,
                 "asn": asn,
-                "ports": db.get("ports", []),
+                "ports": ports,
                 "vulns": [v for v in (db.get("vulns") or []) if is_valid_cve(v)],
-                "score": 40 + min(len(db.get("ports", [])) * 3, 20),
+                "score": score,
+                "label": label,
+                "confidence": conf,
             }
-            if is_cf_ip(ip, cf_nets) or is_excluded_origin_asn(asn):
-                row["score"] = 5
+            if label == "cdn_edge":
                 weak_cands.append(row)
             else:
                 strong_cands.append(row)
@@ -1371,13 +1866,14 @@ async def run_easm_async(args):
     strong_cands.sort(key=lambda x: -x["score"])
     weak_cands.sort(key=lambda x: x["ip"])
 
-    print(Fore.GREEN + f"--- STRONG CANDIDATES (non-CF-edge) ({len(strong_cands)}) ---")
+    print(Fore.GREEN + f"--- POSSIBLE ORIGIN CANDIDATES (non-CDN/edge) ({len(strong_cands)}) ---")
+    print(Fore.LIGHTBLACK_EX + "  Labels: possible_origin / possible_origin_cloud — never treated as confirmed")
     for oc in strong_cands[:15]:
-        print(Fore.GREEN + f"  {oc['ip']:16} [score:{oc['score']:3}] host={oc['host']} | {oc['asn']} | ports={oc['ports'][:8]}")
+        print(Fore.GREEN + f"  {oc['ip']:16} [{oc['label']:22}] conf={oc['confidence']:6} score={oc['score']:3} host={oc['host']} | {oc['asn']} | ports={oc['ports'][:8]}")
     if weak_cands:
-        print(Fore.YELLOW + f"--- WEAK / CF-EDGE / OTHER ({len(weak_cands)}) ---")
+        print(Fore.YELLOW + f"--- CDN / EDGE / FILTERED ({len(weak_cands)}) ---")
         for fc in weak_cands[:10]:
-            print(Fore.YELLOW + f"  {fc['ip']:16} [filtered] host={fc['host']} | {fc['asn']} | ports={fc['ports'][:8]}")
+            print(Fore.YELLOW + f"  {fc['ip']:16} [cdn_edge] host={fc['host']} | {fc['asn']} | ports={fc['ports'][:8]}")
     print()
 
     kev_set = load_kev_set()
